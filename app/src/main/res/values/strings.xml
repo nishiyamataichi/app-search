@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">アプリ検索</string>
+    <string name="widget_search_hint">アプリを検索...</string>
+    <string name="widget_description">端末内のアプリを検索して起動します</string>
+    <string name="search_hint">アプリを検索...</string>
+    <string name="loading_apps">アプリ一覧を読み込み中...</string>
+    <string name="no_results">一致するアプリがありません</string>
+</resources>
