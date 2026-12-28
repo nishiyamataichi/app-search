@@ -3,35 +3,61 @@ package com.example.appsearch
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.text.Normalizer
 
 data class LaunchableApp(
     val label: String,
     val packageName: String,
-    val icon: Drawable,
+    val labelNorm: String,
+    val labelCompact: String,
+    val packageNorm: String,
+    val packageCompact: String,
 )
 
-class AppRepository(private val context: Context) {
+class AppRepository private constructor(private val context: Context) {
 
-    fun loadLaunchableApps(): List<LaunchableApp> {
-        val pm = context.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-            .mapNotNull { resolveInfo ->
-                val packageName = resolveInfo.activityInfo.packageName
-                if (packageName == context.packageName) {
-                    null
-                } else {
-                    LaunchableApp(
-                        label = resolveInfo.loadLabel(pm).toString(),
-                        packageName = packageName,
-                        icon = resolveInfo.loadIcon(pm),
-                    )
-                }
-            }
-            .distinctBy { it.packageName }
-            .sortedBy { it.label.lowercase() }
+    private val cacheFile = File(context.filesDir, CACHE_FILE_NAME)
+    private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_SIZE)
+    private val lock = Any()
+    private val _apps = MutableStateFlow(readCacheFromDisk())
+    val apps: StateFlow<List<LaunchableApp>> = _apps.asStateFlow()
+
+    fun peekIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
+
+    fun loadIcon(packageName: String): ImageBitmap? {
+        iconCache.get(packageName)?.let { return it }
+        return try {
+            val drawable = context.packageManager.getApplicationIcon(packageName)
+            drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX)
+                .asImageBitmap()
+                .also { iconCache.put(packageName, it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun ensureLoaded(): List<LaunchableApp> {
+        val current = _apps.value
+        if (current.isNotEmpty()) {
+            return current
+        }
+        return scanAndPersist()
+    }
+
+    fun refreshBlocking(): List<LaunchableApp> = scanAndPersist()
+
+    fun refreshInBackground() {
+        Thread { refreshBlocking() }.start()
     }
 
     fun filter(apps: List<LaunchableApp>, query: String): List<LaunchableApp> {
@@ -45,11 +71,131 @@ class AppRepository(private val context: Context) {
         ).map { it.app }
     }
 
+    private fun scanAndPersist(): List<LaunchableApp> {
+        val scanned = scanLaunchableApps()
+        synchronized(lock) {
+            val previous = _apps.value
+            if (previous != scanned) {
+                _apps.value = scanned
+                writeCacheToDisk(scanned)
+                evictMissingIcons(previous, scanned)
+            } else if (!cacheFile.exists()) {
+                writeCacheToDisk(scanned)
+            }
+        }
+        return _apps.value
+    }
+
+    private fun scanLaunchableApps(): List<LaunchableApp> {
+        val pm = context.packageManager
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+            .mapNotNull { resolveInfo ->
+                val packageName = resolveInfo.activityInfo.packageName
+                if (packageName == context.packageName) {
+                    null
+                } else {
+                    indexedApp(
+                        label = resolveInfo.loadLabel(pm).toString(),
+                        packageName = packageName,
+                    )
+                }
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    private fun readCacheFromDisk(): List<LaunchableApp> {
+        if (!cacheFile.exists()) {
+            return emptyList()
+        }
+        return try {
+            val root = JSONObject(cacheFile.readText())
+            val array = root.optJSONArray("apps") ?: return emptyList()
+            buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    val label = item.optString("label")
+                    val packageName = item.optString("packageName")
+                    if (label.isBlank() || packageName.isBlank()) {
+                        continue
+                    }
+                    add(
+                        LaunchableApp(
+                            label = label,
+                            packageName = packageName,
+                            labelNorm = item.optString("labelNorm").ifBlank {
+                                normalizeForSearch(label)
+                            },
+                            labelCompact = item.optString("labelCompact").ifBlank {
+                                compactForSearch(normalizeForSearch(label))
+                            },
+                            packageNorm = item.optString("packageNorm").ifBlank {
+                                normalizeForSearch(packageName)
+                            },
+                            packageCompact = item.optString("packageCompact").ifBlank {
+                                compactForSearch(normalizeForSearch(packageName))
+                            },
+                        ),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeCacheToDisk(apps: List<LaunchableApp>) {
+        val array = JSONArray()
+        apps.forEach { app ->
+            array.put(
+                JSONObject()
+                    .put("label", app.label)
+                    .put("packageName", app.packageName)
+                    .put("labelNorm", app.labelNorm)
+                    .put("labelCompact", app.labelCompact)
+                    .put("packageNorm", app.packageNorm)
+                    .put("packageCompact", app.packageCompact),
+            )
+        }
+        val payload = JSONObject()
+            .put("version", CACHE_VERSION)
+            .put("apps", array)
+            .toString()
+        val tempFile = File(context.filesDir, "$CACHE_FILE_NAME.tmp")
+        tempFile.writeText(payload)
+        if (cacheFile.exists()) {
+            cacheFile.delete()
+        }
+        if (!tempFile.renameTo(cacheFile)) {
+            cacheFile.writeText(payload)
+            tempFile.delete()
+        }
+    }
+
+    private fun evictMissingIcons(
+        previous: List<LaunchableApp>,
+        current: List<LaunchableApp>,
+    ) {
+        val currentPackages = current.mapTo(HashSet()) { it.packageName }
+        previous.forEach { app ->
+            if (app.packageName !in currentPackages) {
+                iconCache.remove(app.packageName)
+            }
+        }
+        current.forEach { app ->
+            val old = previous.firstOrNull { it.packageName == app.packageName }
+            if (old != null && old.label != app.label) {
+                iconCache.remove(app.packageName)
+            }
+        }
+    }
+
     private fun scoreApp(app: LaunchableApp, query: PreparedQuery): Int {
-        val labelNorm = normalizeForSearch(app.label)
-        val labelCompact = compactForSearch(labelNorm)
-        val packageNorm = normalizeForSearch(app.packageName)
-        val packageCompact = compactForSearch(packageNorm)
+        val labelNorm = app.labelNorm
+        val labelCompact = app.labelCompact
+        val packageNorm = app.packageNorm
+        val packageCompact = app.packageCompact
         val packageTokens = packageNorm.split('.', '-', '_').filter { it.isNotEmpty() }
 
         prefixScore(labelNorm, labelCompact, query)?.let { return SCORE_PREFIX + it }
@@ -193,12 +339,38 @@ class AppRepository(private val context: Context) {
     }
 
     companion object {
+        private const val CACHE_FILE_NAME = "launchable_apps.json"
+        private const val CACHE_VERSION = 1
+        private const val ICON_CACHE_SIZE = 96
+        private const val ICON_SIZE_PX = 96
         private const val SCORE_PREFIX = 1000
         private const val SCORE_PARTIAL = 800
         private const val SCORE_ALIAS = 600
         private const val SCORE_ROMAJI = 400
         private const val SCORE_PACKAGE = 200
         private const val SCORE_SUBSEQUENCE = 100
+
+        @Volatile
+        private var instance: AppRepository? = null
+
+        fun get(context: Context): AppRepository {
+            return instance ?: synchronized(this) {
+                instance ?: AppRepository(context.applicationContext).also { instance = it }
+            }
+        }
+
+        fun indexedApp(label: String, packageName: String): LaunchableApp {
+            val labelNorm = normalizeForSearch(label)
+            val packageNorm = normalizeForSearch(packageName)
+            return LaunchableApp(
+                label = label,
+                packageName = packageName,
+                labelNorm = labelNorm,
+                labelCompact = compactForSearch(labelNorm),
+                packageNorm = packageNorm,
+                packageCompact = compactForSearch(packageNorm),
+            )
+        }
 
         fun normalizeForSearch(input: String): String {
             val nfkc = Normalizer.normalize(input.trim(), Normalizer.Form.NFKC)

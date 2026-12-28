@@ -17,6 +17,11 @@ class SearchWidgetProvider : AppWidgetProvider() {
         appWidgetIds.forEach { appWidgetId ->
             updateAppWidget(context, appWidgetManager, appWidgetId)
         }
+        AppRepository.get(context).refreshInBackground()
+    }
+
+    override fun onEnabled(context: Context) {
+        AppRepository.get(context).refreshInBackground()
     }
 
     companion object {

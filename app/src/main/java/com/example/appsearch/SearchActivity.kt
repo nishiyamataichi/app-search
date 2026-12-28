@@ -32,24 +32,26 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -60,7 +62,7 @@ class SearchActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
 
-        val repository = AppRepository(this)
+        val repository = AppRepository.get(this)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme()) {
                 SearchScreen(
@@ -86,15 +88,18 @@ private fun SearchScreen(
     onLaunchApp: (String) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    var apps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
+    val apps by repository.apps.collectAsState()
     val filteredApps = remember(apps, query) { repository.filter(apps, query) }
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(Unit) {
-        apps = withContext(Dispatchers.IO) { repository.loadLaunchableApps() }
         focusRequester.requestFocus()
         keyboardController?.show()
+        withContext(Dispatchers.IO) {
+            repository.ensureLoaded()
+            repository.refreshBlocking()
+        }
     }
 
     Box(
@@ -174,7 +179,11 @@ private fun SearchScreen(
                         contentPadding = PaddingValues(vertical = 8.dp),
                     ) {
                         items(filteredApps, key = { it.packageName }) { app ->
-                            AppRow(app = app, onClick = { onLaunchApp(app.packageName) })
+                            AppRow(
+                                app = app,
+                                repository = repository,
+                                onClick = { onLaunchApp(app.packageName) },
+                            )
                         }
                     }
                 }
@@ -186,10 +195,18 @@ private fun SearchScreen(
 @Composable
 private fun AppRow(
     app: LaunchableApp,
+    repository: AppRepository,
     onClick: () -> Unit,
 ) {
-    val iconBitmap = remember(app.packageName) {
-        app.icon.toBitmap(width = 96, height = 96).asImageBitmap()
+    var iconBitmap by remember(app.packageName) {
+        mutableStateOf(repository.peekIcon(app.packageName))
+    }
+    LaunchedEffect(app.packageName) {
+        if (iconBitmap == null) {
+            iconBitmap = withContext(Dispatchers.IO) {
+                repository.loadIcon(app.packageName)
+            }
+        }
     }
     Row(
         modifier = Modifier
@@ -198,16 +215,32 @@ private fun AppRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Image(
-            bitmap = iconBitmap,
-            contentDescription = null,
-            modifier = Modifier.size(40.dp),
-        )
+        AppIcon(bitmap = iconBitmap)
         Spacer(modifier = Modifier.width(14.dp))
         Text(
             text = app.label,
             style = MaterialTheme.typography.bodyLarge,
             color = Color(0xFF202124),
+        )
+    }
+}
+
+@Composable
+private fun AppIcon(bitmap: ImageBitmap?) {
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFE8EAED)),
         )
     }
 }
