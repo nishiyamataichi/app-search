@@ -1,5 +1,7 @@
 package com.example.appsearch
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,7 +35,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -57,6 +59,8 @@ import kotlinx.coroutines.withContext
 
 class SearchActivity : ComponentActivity() {
 
+    private var isLaunchingApp = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -68,28 +72,86 @@ class SearchActivity : ComponentActivity() {
                 SearchScreen(
                     repository = repository,
                     onDismiss = { finish() },
-                    onLaunchApp = { packageName ->
-                        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-                        if (launchIntent != null) {
-                            startActivity(launchIntent)
-                            finish()
-                        }
-                    },
+                    onLaunchApp = { app -> launchApp(app, repository) },
                 )
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        isLaunchingApp = false
+    }
+
+    private fun launchApp(app: LaunchableApp, repository: AppRepository) {
+        if (isLaunchingApp) {
+            return
+        }
+        isLaunchingApp = true
+
+        val directIntent = AppRepository.buildDirectLaunchIntent(app)
+        if (directIntent != null) {
+            try {
+                startActivity(directIntent)
+                finish()
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Fall back to PackageManager lookup below.
+            } catch (_: SecurityException) {
+                // Fall back to PackageManager lookup below.
+            }
+        }
+
+        val fallbackIntent = packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        }
+        if (fallbackIntent != null) {
+            try {
+                startActivity(fallbackIntent)
+                repository.refreshInBackground(force = true)
+                finish()
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Reset guard and refresh cache below.
+            } catch (_: SecurityException) {
+                // Reset guard and refresh cache below.
+            }
+        }
+
+        isLaunchingApp = false
+        repository.refreshInBackground(force = true)
+    }
 }
+
+private data class FilteredState(
+    val query: String,
+    val apps: List<LaunchableApp>,
+    val results: List<LaunchableApp>,
+)
 
 @Composable
 private fun SearchScreen(
     repository: AppRepository,
     onDismiss: () -> Unit,
-    onLaunchApp: (String) -> Unit,
+    onLaunchApp: (LaunchableApp) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val apps by repository.apps.collectAsState()
-    val filteredApps = remember(apps, query) { repository.filter(apps, query) }
+    var filteredState by remember {
+        mutableStateOf(FilteredState(query = "", apps = apps, results = apps))
+    }
+    LaunchedEffect(apps, query) {
+        if (query.isBlank()) {
+            filteredState = FilteredState(query = query, apps = apps, results = apps)
+        } else {
+            val results = withContext(Dispatchers.Default) {
+                repository.filter(apps, query)
+            }
+            filteredState = FilteredState(query = query, apps = apps, results = results)
+        }
+    }
+    val filteredApps = if (query.isBlank()) apps else filteredState.results
+    val isInitialFilterPending = query.isNotBlank() && filteredState.apps.isEmpty() && apps.isNotEmpty()
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -98,8 +160,8 @@ private fun SearchScreen(
         keyboardController?.show()
         withContext(Dispatchers.IO) {
             repository.ensureLoaded()
-            repository.refreshBlocking()
         }
+        repository.scheduleRefreshIfNeeded()
     }
 
     Box(
@@ -168,7 +230,11 @@ private fun SearchScreen(
                 if (filteredApps.isEmpty()) {
                     Text(
                         text = stringResource(
-                            if (apps.isEmpty()) R.string.loading_apps else R.string.no_results,
+                            if (apps.isEmpty() || isInitialFilterPending) {
+                                R.string.loading_apps
+                            } else {
+                                R.string.no_results
+                            },
                         ),
                         modifier = Modifier.padding(20.dp),
                         color = Color(0xFF5F6368),
@@ -182,7 +248,7 @@ private fun SearchScreen(
                             AppRow(
                                 app = app,
                                 repository = repository,
-                                onClick = { onLaunchApp(app.packageName) },
+                                onClick = { onLaunchApp(app) },
                             )
                         }
                     }

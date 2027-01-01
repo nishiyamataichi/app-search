@@ -1,5 +1,6 @@
 package com.example.appsearch
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -7,13 +8,21 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.Normalizer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class LaunchableApp(
     val label: String,
@@ -22,203 +31,163 @@ data class LaunchableApp(
     val labelCompact: String,
     val packageNorm: String,
     val packageCompact: String,
+    val activityName: String = "",
 )
 
-class AppRepository private constructor(private val context: Context) {
+internal data class CachedAppData(
+    val version: Int,
+    val apps: List<LaunchableApp>,
+    val needsMigration: Boolean,
+)
 
-    private val cacheFile = File(context.filesDir, CACHE_FILE_NAME)
-    private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_SIZE)
-    private val lock = Any()
-    private val _apps = MutableStateFlow(readCacheFromDisk())
-    val apps: StateFlow<List<LaunchableApp>> = _apps.asStateFlow()
+internal data class PreparedKeyword(
+    val normalized: String,
+    val compact: String,
+    val foldedCompact: String,
+    val skeleton: String,
+)
 
-    fun peekIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
+internal data class PreparedAliasGroup(
+    val keywords: List<PreparedKeyword>,
+    val targets: List<String>,
+)
 
-    fun loadIcon(packageName: String): ImageBitmap? {
-        iconCache.get(packageName)?.let { return it }
-        return try {
-            val drawable = context.packageManager.getApplicationIcon(packageName)
-            drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX)
-                .asImageBitmap()
-                .also { iconCache.put(packageName, it) }
-        } catch (_: Exception) {
-            null
+internal class AppSearchIndex(
+    private val aliasGroupsProvider: () -> List<PreparedAliasGroup>,
+) {
+    private val indexLock = Any()
+
+    @Volatile
+    private var cachedIndex: PreparedAppIndex? = null
+
+    fun warmUp(apps: List<LaunchableApp>) {
+        if (apps.isEmpty()) {
+            aliasGroupsProvider()
+            return
         }
-    }
-
-    fun ensureLoaded(): List<LaunchableApp> {
-        val current = _apps.value
-        if (current.isNotEmpty()) {
-            return current
-        }
-        return scanAndPersist()
-    }
-
-    fun refreshBlocking(): List<LaunchableApp> = scanAndPersist()
-
-    fun refreshInBackground() {
-        Thread { refreshBlocking() }.start()
+        val aliasGroups = aliasGroupsProvider()
+        getOrBuildIndex(apps, aliasGroups)
     }
 
     fun filter(apps: List<LaunchableApp>, query: String): List<LaunchableApp> {
         val prepared = PreparedQuery.from(query) ?: return apps
-        return apps.mapNotNull { app ->
-            val score = scoreApp(app, prepared)
-            if (score > 0) ScoredApp(app, score) else null
+        val aliasGroups = aliasGroupsProvider()
+        val aliasGroupLevels = computeAliasGroupLevels(prepared, aliasGroups)
+        val index = getOrBuildIndex(apps, aliasGroups)
+        return index.entries.mapNotNull { entry ->
+            val score = scoreApp(entry, prepared, aliasGroupLevels)
+            if (score > 0) ScoredEntry(entry, score) else null
         }.sortedWith(
-            compareByDescending<ScoredApp> { it.score }
-                .thenBy { it.app.label.lowercase() },
-        ).map { it.app }
+            compareByDescending<ScoredEntry> { it.score }
+                .thenBy { it.entry.labelLower },
+        ).map { it.entry.app }
     }
 
-    private fun scanAndPersist(): List<LaunchableApp> {
-        val scanned = scanLaunchableApps()
-        synchronized(lock) {
-            val previous = _apps.value
-            if (previous != scanned) {
-                _apps.value = scanned
-                writeCacheToDisk(scanned)
-                evictMissingIcons(previous, scanned)
-            } else if (!cacheFile.exists()) {
-                writeCacheToDisk(scanned)
-            }
+    private fun getOrBuildIndex(
+        apps: List<LaunchableApp>,
+        aliasGroups: List<PreparedAliasGroup>,
+    ): PreparedAppIndex {
+        val current = cachedIndex
+        if (current != null && current.sourceApps === apps) {
+            return current
         }
-        return _apps.value
+        synchronized(indexLock) {
+            val rechecked = cachedIndex
+            if (rechecked != null && rechecked.sourceApps === apps) {
+                return rechecked
+            }
+            val built = buildIndex(apps, aliasGroups)
+            cachedIndex = built
+            return built
+        }
     }
 
-    private fun scanLaunchableApps(): List<LaunchableApp> {
-        val pm = context.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-            .mapNotNull { resolveInfo ->
-                val packageName = resolveInfo.activityInfo.packageName
-                if (packageName == context.packageName) {
-                    null
-                } else {
-                    indexedApp(
-                        label = resolveInfo.loadLabel(pm).toString(),
-                        packageName = packageName,
-                    )
+    private fun buildIndex(
+        apps: List<LaunchableApp>,
+        aliasGroups: List<PreparedAliasGroup>,
+    ): PreparedAppIndex {
+        val entries = apps.map { app ->
+            val matchedIndices = ArrayList<Int>()
+            for (groupIndex in aliasGroups.indices) {
+                val group = aliasGroups[groupIndex]
+                val targetHit = group.targets.any { target ->
+                    target.isNotEmpty() && (
+                        app.labelNorm == target || app.labelNorm.contains(target) ||
+                            app.labelCompact == target || app.labelCompact.contains(target) ||
+                            app.packageNorm == target || app.packageNorm.contains(target) ||
+                            app.packageCompact == target || app.packageCompact.contains(target)
+                        )
+                }
+                if (targetHit) {
+                    matchedIndices.add(groupIndex)
                 }
             }
-            .distinctBy { it.packageName }
-            .sortedBy { it.label.lowercase() }
-    }
-
-    private fun readCacheFromDisk(): List<LaunchableApp> {
-        if (!cacheFile.exists()) {
-            return emptyList()
-        }
-        return try {
-            val root = JSONObject(cacheFile.readText())
-            val array = root.optJSONArray("apps") ?: return emptyList()
-            buildList {
-                for (index in 0 until array.length()) {
-                    val item = array.optJSONObject(index) ?: continue
-                    val label = item.optString("label")
-                    val packageName = item.optString("packageName")
-                    if (label.isBlank() || packageName.isBlank()) {
-                        continue
-                    }
-                    add(
-                        LaunchableApp(
-                            label = label,
-                            packageName = packageName,
-                            labelNorm = item.optString("labelNorm").ifBlank {
-                                normalizeForSearch(label)
-                            },
-                            labelCompact = item.optString("labelCompact").ifBlank {
-                                compactForSearch(normalizeForSearch(label))
-                            },
-                            packageNorm = item.optString("packageNorm").ifBlank {
-                                normalizeForSearch(packageName)
-                            },
-                            packageCompact = item.optString("packageCompact").ifBlank {
-                                compactForSearch(normalizeForSearch(packageName))
-                            },
-                        ),
-                    )
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun writeCacheToDisk(apps: List<LaunchableApp>) {
-        val array = JSONArray()
-        apps.forEach { app ->
-            array.put(
-                JSONObject()
-                    .put("label", app.label)
-                    .put("packageName", app.packageName)
-                    .put("labelNorm", app.labelNorm)
-                    .put("labelCompact", app.labelCompact)
-                    .put("packageNorm", app.packageNorm)
-                    .put("packageCompact", app.packageCompact),
+            PreparedAppEntry(
+                app = app,
+                labelLower = app.label.lowercase(),
+                packageTokens = app.packageNorm.split('.', '-', '_').filter { it.isNotEmpty() },
+                labelSkeleton = AppRepository.skeletonOf(app.labelNorm, app.labelCompact),
+                packageSkeleton = AppRepository.skeletonOf(app.packageNorm, app.packageCompact),
+                foldedLabelCompact = AppRepository.foldLatinForRomaji(app.labelCompact),
+                foldedPackageCompact = AppRepository.foldLatinForRomaji(app.packageCompact),
+                matchedAliasGroupIndices = matchedIndices.toIntArray(),
             )
         }
-        val payload = JSONObject()
-            .put("version", CACHE_VERSION)
-            .put("apps", array)
-            .toString()
-        val tempFile = File(context.filesDir, "$CACHE_FILE_NAME.tmp")
-        tempFile.writeText(payload)
-        if (cacheFile.exists()) {
-            cacheFile.delete()
-        }
-        if (!tempFile.renameTo(cacheFile)) {
-            cacheFile.writeText(payload)
-            tempFile.delete()
-        }
+        return PreparedAppIndex(sourceApps = apps, entries = entries)
     }
 
-    private fun evictMissingIcons(
-        previous: List<LaunchableApp>,
-        current: List<LaunchableApp>,
-    ) {
-        val currentPackages = current.mapTo(HashSet()) { it.packageName }
-        previous.forEach { app ->
-            if (app.packageName !in currentPackages) {
-                iconCache.remove(app.packageName)
+    private fun computeAliasGroupLevels(
+        query: PreparedQuery,
+        aliasGroups: List<PreparedAliasGroup>,
+    ): IntArray {
+        val levels = IntArray(aliasGroups.size)
+        for (index in aliasGroups.indices) {
+            var bestLevel = 0
+            val keywords = aliasGroups[index].keywords
+            for (kwIndex in keywords.indices) {
+                val level = keywordMatchLevel(query, keywords[kwIndex])
+                if (level > bestLevel) {
+                    bestLevel = level
+                    if (bestLevel == 2) {
+                        break
+                    }
+                }
             }
+            levels[index] = bestLevel
         }
-        current.forEach { app ->
-            val old = previous.firstOrNull { it.packageName == app.packageName }
-            if (old != null && old.label != app.label) {
-                iconCache.remove(app.packageName)
-            }
-        }
+        return levels
     }
 
-    private fun scoreApp(app: LaunchableApp, query: PreparedQuery): Int {
+    private fun scoreApp(
+        entry: PreparedAppEntry,
+        query: PreparedQuery,
+        aliasGroupLevels: IntArray,
+    ): Int {
+        val app = entry.app
         val labelNorm = app.labelNorm
         val labelCompact = app.labelCompact
         val packageNorm = app.packageNorm
         val packageCompact = app.packageCompact
-        val packageTokens = packageNorm.split('.', '-', '_').filter { it.isNotEmpty() }
-        val labelSkeleton = skeletonOf(labelNorm, labelCompact)
-        val packageSkeleton = skeletonOf(packageNorm, packageCompact)
 
         prefixScore(labelNorm, labelCompact, query)?.let { return SCORE_PREFIX + it }
         containsScore(labelNorm, labelCompact, query)?.let { return SCORE_PARTIAL + it }
 
-        val aliasScore = aliasScore(labelNorm, labelCompact, packageNorm, packageCompact, query)
+        val aliasScore = aliasScore(entry.matchedAliasGroupIndices, aliasGroupLevels)
         if (aliasScore > 0) {
             return aliasScore
         }
 
         if (query.romaji.isNotEmpty()) {
-            val foldedLabel = foldLatinForRomaji(labelCompact)
-            val foldedQuery = foldLatinForRomaji(query.romaji)
+            val foldedLabel = entry.foldedLabelCompact
+            val foldedQuery = query.foldedRomaji
             if (foldedLabel.startsWith(foldedQuery) || foldedLabel.contains(foldedQuery)) {
                 return SCORE_ROMAJI + if (foldedLabel.startsWith(foldedQuery)) 20 else 0
             }
         }
 
         if (query.skeleton.length >= 2) {
-            val labelHit = skeletonHits(query.skeleton, labelSkeleton)
-            val packageHit = skeletonHits(query.skeleton, packageSkeleton)
+            val labelHit = skeletonHits(query.skeleton, entry.labelSkeleton)
+            val packageHit = skeletonHits(query.skeleton, entry.packageSkeleton)
             if (labelHit > 0) {
                 return SCORE_SKELETON + labelHit
             }
@@ -229,16 +198,16 @@ class AppRepository private constructor(private val context: Context) {
 
         val packageHit = packageNorm.contains(query.normalized) ||
             packageCompact.contains(query.compact) ||
-            packageTokens.any { token ->
+            entry.packageTokens.any { token ->
                 token.startsWith(query.compact) || token.contains(query.compact)
             } ||
             (
                 query.romaji.isNotEmpty() &&
-                    foldLatinForRomaji(packageCompact).contains(foldLatinForRomaji(query.romaji))
+                    entry.foldedPackageCompact.contains(query.foldedRomaji)
                 )
         if (packageHit && query.compact.isNotEmpty()) {
             val prefixBonus = if (
-                packageTokens.any { it.startsWith(query.compact) } ||
+                entry.packageTokens.any { it.startsWith(query.compact) } ||
                 packageCompact.startsWith(query.compact)
             ) {
                 20
@@ -248,12 +217,12 @@ class AppRepository private constructor(private val context: Context) {
             return SCORE_PACKAGE + prefixBonus
         }
 
-        if (query.compact.length >= 2 && isSubsequence(query.compact, labelCompact)) {
-            return SCORE_SUBSEQUENCE + subsequenceBonus(query.compact, labelCompact)
+        if (query.compact.length >= 2 && AppRepository.isSubsequence(query.compact, labelCompact)) {
+            return SCORE_SUBSEQUENCE + AppRepository.subsequenceBonus(query.compact, labelCompact)
         }
         if (
             query.romaji.length >= 2 &&
-            isSubsequence(foldLatinForRomaji(query.romaji), foldLatinForRomaji(labelCompact))
+            AppRepository.isSubsequence(query.foldedRomaji, entry.foldedLabelCompact)
         ) {
             return SCORE_SUBSEQUENCE
         }
@@ -268,7 +237,7 @@ class AppRepository private constructor(private val context: Context) {
         return when {
             targetSkeleton.startsWith(querySkeleton) -> 30
             targetSkeleton.contains(querySkeleton) -> 20
-            querySkeleton.length >= 3 && isSubsequence(querySkeleton, targetSkeleton) -> 10
+            querySkeleton.length >= 3 && AppRepository.isSubsequence(querySkeleton, targetSkeleton) -> 10
             else -> 0
         }
     }
@@ -298,25 +267,17 @@ class AppRepository private constructor(private val context: Context) {
     }
 
     private fun aliasScore(
-        labelNorm: String,
-        labelCompact: String,
-        packageNorm: String,
-        packageCompact: String,
-        query: PreparedQuery,
+        matchedAliasGroupIndices: IntArray,
+        aliasGroupLevels: IntArray,
     ): Int {
-        val haystacks = listOf(labelNorm, labelCompact, packageNorm, packageCompact)
         var bestKeywordLevel = 0
-        ALIAS_GROUPS.forEach { group ->
-            val targetHit = group.targets.any { target ->
-                target.isNotEmpty() && haystacks.any { haystack ->
-                    haystack == target || haystack.contains(target)
+        for (i in matchedAliasGroupIndices.indices) {
+            val level = aliasGroupLevels[matchedAliasGroupIndices[i]]
+            if (level > bestKeywordLevel) {
+                bestKeywordLevel = level
+                if (bestKeywordLevel == 2) {
+                    return SCORE_ALIAS_EXACT
                 }
-            }
-            if (!targetHit) {
-                return@forEach
-            }
-            group.keywords.forEach { keyword ->
-                bestKeywordLevel = maxOf(bestKeywordLevel, keywordMatchLevel(query, keyword))
             }
         }
         return when (bestKeywordLevel) {
@@ -326,41 +287,58 @@ class AppRepository private constructor(private val context: Context) {
         }
     }
 
-    private fun keywordMatchLevel(query: PreparedQuery, keyword: String): Int {
-        val keywordCompact = compactForSearch(keyword)
-        if (query.normalized == keyword || query.compact == keywordCompact) {
+    private fun keywordMatchLevel(query: PreparedQuery, keyword: PreparedKeyword): Int {
+        val keywordNorm = keyword.normalized
+        val keywordCompact = keyword.compact
+        if (query.normalized == keywordNorm || query.compact == keywordCompact) {
             return 2
         }
         if (query.compact.length < 2 && query.normalized.length < 2) {
             return 0
         }
-        val prefixHit = keyword.startsWith(query.normalized) ||
+        val prefixHit = keywordNorm.startsWith(query.normalized) ||
             keywordCompact.startsWith(query.compact) ||
-            query.normalized.startsWith(keyword) ||
+            query.normalized.startsWith(keywordNorm) ||
             query.compact.startsWith(keywordCompact)
         if (prefixHit) {
             return 2
         }
-        val partialHit = keyword.contains(query.normalized) ||
+        val partialHit = keywordNorm.contains(query.normalized) ||
             keywordCompact.contains(query.compact) ||
-            query.normalized.contains(keyword) ||
+            query.normalized.contains(keywordNorm) ||
             query.compact.contains(keywordCompact) ||
             (
                 query.romaji.isNotEmpty() &&
-                    foldLatinForRomaji(keywordCompact).contains(foldLatinForRomaji(query.romaji))
+                    keyword.foldedCompact.contains(query.foldedRomaji)
                 ) ||
             (
                 query.skeleton.length >= 3 &&
-                    skeletonOf(keyword, keywordCompact).let { keywordSkeleton ->
-                        keywordSkeleton.contains(query.skeleton) ||
-                            isSubsequence(query.skeleton, keywordSkeleton)
-                    }
+                    (
+                        keyword.skeleton.contains(query.skeleton) ||
+                            AppRepository.isSubsequence(query.skeleton, keyword.skeleton)
+                        )
                 )
         return if (partialHit) 1 else 0
     }
 
-    private data class ScoredApp(
+    private class PreparedAppIndex(
+        val sourceApps: List<LaunchableApp>,
+        val entries: List<PreparedAppEntry>,
+    )
+
+    private class PreparedAppEntry(
         val app: LaunchableApp,
+        val labelLower: String,
+        val packageTokens: List<String>,
+        val labelSkeleton: String,
+        val packageSkeleton: String,
+        val foldedLabelCompact: String,
+        val foldedPackageCompact: String,
+        val matchedAliasGroupIndices: IntArray,
+    )
+
+    private data class ScoredEntry(
+        val entry: PreparedAppEntry,
         val score: Int,
     )
 
@@ -368,13 +346,14 @@ class AppRepository private constructor(private val context: Context) {
         val normalized: String,
         val compact: String,
         val romaji: String,
+        val foldedRomaji: String,
         val skeleton: String,
         val hasKana: Boolean,
     ) {
         companion object {
             fun from(raw: String): PreparedQuery? {
-                val normalized = normalizeForSearch(raw)
-                val compact = compactForSearch(normalized)
+                val normalized = AppRepository.normalizeForSearch(raw)
+                val compact = AppRepository.compactForSearch(normalized)
                 if (normalized.isEmpty() && compact.isEmpty()) {
                     return null
                 }
@@ -382,15 +361,17 @@ class AppRepository private constructor(private val context: Context) {
                     ch in '\u3040'..'\u309F' || ch in '\u30A0'..'\u30FF'
                 } || normalized.any { it in '\u3040'..'\u309F' }
                 val romaji = if (hasKana) {
-                    compactForSearch(toRomaji(normalized))
+                    AppRepository.compactForSearch(AppRepository.toRomaji(normalized))
                 } else {
                     compact
                 }
+                val foldedRomaji = AppRepository.foldLatinForRomaji(romaji)
                 return PreparedQuery(
                     normalized = normalized,
                     compact = compact,
                     romaji = romaji,
-                    skeleton = consonantSkeleton(foldLatinForRomaji(romaji)),
+                    foldedRomaji = foldedRomaji,
+                    skeleton = AppRepository.consonantSkeleton(foldedRomaji),
                     hasKana = hasKana,
                 )
             }
@@ -398,10 +379,6 @@ class AppRepository private constructor(private val context: Context) {
     }
 
     companion object {
-        private const val CACHE_FILE_NAME = "launchable_apps.json"
-        private const val CACHE_VERSION = 1
-        private const val ICON_CACHE_SIZE = 96
-        private const val ICON_SIZE_PX = 96
         private const val SCORE_PREFIX = 1000
         private const val SCORE_PARTIAL = 800
         private const val SCORE_ALIAS_EXACT = 700
@@ -410,6 +387,264 @@ class AppRepository private constructor(private val context: Context) {
         private const val SCORE_SKELETON = 400
         private const val SCORE_PACKAGE = 200
         private const val SCORE_SUBSEQUENCE = 100
+    }
+}
+
+class AppRepository private constructor(private val context: Context) {
+
+    private val cacheFile = File(context.filesDir, CACHE_FILE_NAME)
+    private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_SIZE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val searchIndex = AppSearchIndex { ALIAS_GROUPS }
+
+    // Keep diskLoadLock and scanLock strictly separate (never nested) to avoid deadlocks.
+    private val diskLoadLock = Any()
+
+    @Volatile
+    private var diskCacheLoaded = false
+
+    @Volatile
+    private var loadedCacheVersion = 0
+
+    @Volatile
+    private var needsCacheMigration = false
+
+    private val scanLock = Any()
+    private val isScanning = AtomicBoolean(false)
+
+    @Volatile
+    private var lastScanTimeMs = 0L
+
+    private val scheduledRefreshJob = AtomicReference<Job?>(null)
+
+    private val _apps = MutableStateFlow<List<LaunchableApp>>(emptyList())
+    val apps: StateFlow<List<LaunchableApp>> = _apps.asStateFlow()
+
+    fun peekIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
+
+    fun loadIcon(packageName: String): ImageBitmap? {
+        iconCache.get(packageName)?.let { return it }
+        return try {
+            val drawable = context.packageManager.getApplicationIcon(packageName)
+            drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX)
+                .asImageBitmap()
+                .also { iconCache.put(packageName, it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun preloadInBackground() {
+        scope.launch {
+            val loaded = loadCacheFromDiskIfNeeded()
+            if (loaded.isEmpty()) {
+                if (!isScanning.get()) {
+                    scanAndPersist()
+                }
+            } else {
+                warmUpSearchIndexInBackground(loaded)
+                if (shouldBackgroundRefresh()) {
+                    scheduleDeferredRefresh()
+                }
+            }
+        }
+    }
+
+    fun ensureLoaded(): List<LaunchableApp> {
+        val current = loadCacheFromDiskIfNeeded()
+        if (current.isNotEmpty()) {
+            warmUpSearchIndexInBackground(current)
+            return current
+        }
+        return scanAndPersist()
+    }
+
+    fun scheduleRefreshIfNeeded() {
+        if (shouldBackgroundRefresh()) {
+            scheduleDeferredRefresh()
+        }
+    }
+
+    fun refreshBlocking(): List<LaunchableApp> {
+        cancelScheduledRefresh()
+        return scanAndPersist()
+    }
+
+    fun refreshInBackground(force: Boolean = false) {
+        scope.launch {
+            if (force) {
+                cancelScheduledRefresh()
+                scanAndPersist()
+                return@launch
+            }
+            loadCacheFromDiskIfNeeded()
+            if (shouldBackgroundRefresh() && !isScanning.get()) {
+                scanAndPersist()
+            }
+        }
+    }
+
+    fun filter(apps: List<LaunchableApp>, query: String): List<LaunchableApp> {
+        return searchIndex.filter(apps, query)
+    }
+
+    private fun loadCacheFromDiskIfNeeded(): List<LaunchableApp> {
+        if (diskCacheLoaded) {
+            return _apps.value
+        }
+        synchronized(diskLoadLock) {
+            if (diskCacheLoaded) {
+                return _apps.value
+            }
+            val cached = readCacheFromDisk()
+            if (diskCacheLoaded || lastScanTimeMs > 0L) {
+                return _apps.value
+            }
+            loadedCacheVersion = cached.version
+            needsCacheMigration = cached.needsMigration
+            if (cached.apps.isNotEmpty()) {
+                _apps.compareAndSet(emptyList(), cached.apps)
+            }
+            diskCacheLoaded = true
+            return _apps.value
+        }
+    }
+
+    private fun shouldBackgroundRefresh(): Boolean {
+        return isRefreshDue(
+            needsMigration = needsCacheMigration,
+            loadedVersion = loadedCacheVersion,
+            lastScanMs = lastScanTimeMs,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun scheduleDeferredRefresh() {
+        val existing = scheduledRefreshJob.get()
+        if (existing != null && existing.isActive) {
+            return
+        }
+        val job = scope.launch {
+            delay(DEFERRED_REFRESH_DELAY_MS)
+            if (shouldBackgroundRefresh() && !isScanning.get()) {
+                scanAndPersist()
+            }
+        }
+        if (!scheduledRefreshJob.compareAndSet(existing, job)) {
+            job.cancel()
+        }
+    }
+
+    private fun cancelScheduledRefresh() {
+        scheduledRefreshJob.getAndSet(null)?.cancel()
+    }
+
+    private fun warmUpSearchIndexInBackground(apps: List<LaunchableApp>) {
+        scope.launch(Dispatchers.Default) {
+            searchIndex.warmUp(apps)
+        }
+    }
+
+    private fun scanAndPersist(): List<LaunchableApp> {
+        synchronized(scanLock) {
+            isScanning.set(true)
+            try {
+                val scanned = scanLaunchableApps()
+                val previous = _apps.value
+                val shouldWrite = previous != scanned ||
+                    !cacheFile.exists() ||
+                    loadedCacheVersion < CACHE_VERSION ||
+                    needsCacheMigration
+                if (previous != scanned) {
+                    _apps.value = scanned
+                    evictMissingIcons(previous, scanned)
+                }
+                if (shouldWrite) {
+                    writeCacheToDisk(scanned)
+                }
+                loadedCacheVersion = CACHE_VERSION
+                needsCacheMigration = false
+                diskCacheLoaded = true
+                lastScanTimeMs = System.currentTimeMillis()
+                warmUpSearchIndexInBackground(_apps.value)
+                return _apps.value
+            } finally {
+                isScanning.set(false)
+            }
+        }
+    }
+
+    private fun scanLaunchableApps(): List<LaunchableApp> {
+        val pm = context.packageManager
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+            .mapNotNull { resolveInfo ->
+                val activityInfo = resolveInfo.activityInfo ?: return@mapNotNull null
+                val packageName = activityInfo.packageName
+                if (packageName == context.packageName) {
+                    null
+                } else {
+                    indexedApp(
+                        label = resolveInfo.loadLabel(pm).toString(),
+                        packageName = packageName,
+                        activityName = activityInfo.name.orEmpty(),
+                    )
+                }
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    private fun readCacheFromDisk(): CachedAppData {
+        if (!cacheFile.exists()) {
+            return CachedAppData(version = 0, apps = emptyList(), needsMigration = false)
+        }
+        return try {
+            parseCacheJson(cacheFile.readText())
+        } catch (_: Exception) {
+            CachedAppData(version = 0, apps = emptyList(), needsMigration = false)
+        }
+    }
+
+    private fun writeCacheToDisk(apps: List<LaunchableApp>) {
+        val payload = serializeCacheJson(apps)
+        val tempFile = File(context.filesDir, "$CACHE_FILE_NAME.tmp")
+        tempFile.writeText(payload)
+        if (cacheFile.exists()) {
+            cacheFile.delete()
+        }
+        if (!tempFile.renameTo(cacheFile)) {
+            cacheFile.writeText(payload)
+            tempFile.delete()
+        }
+    }
+
+    private fun evictMissingIcons(
+        previous: List<LaunchableApp>,
+        current: List<LaunchableApp>,
+    ) {
+        val currentPackages = current.mapTo(HashSet()) { it.packageName }
+        previous.forEach { app ->
+            if (app.packageName !in currentPackages) {
+                iconCache.remove(app.packageName)
+            }
+        }
+        val previousByPackage = previous.associateBy { it.packageName }
+        current.forEach { app ->
+            val old = previousByPackage[app.packageName]
+            if (old != null && old.label != app.label) {
+                iconCache.remove(app.packageName)
+            }
+        }
+    }
+
+    companion object {
+        private const val CACHE_FILE_NAME = "launchable_apps.json"
+        internal const val CACHE_VERSION = 2
+        private const val ICON_CACHE_SIZE = 96
+        private const val ICON_SIZE_PX = 96
+        internal const val REFRESH_TTL_MS = 5 * 60 * 1000L
+        private const val DEFERRED_REFRESH_DELAY_MS = 1500L
 
         @Volatile
         private var instance: AppRepository? = null
@@ -420,7 +655,115 @@ class AppRepository private constructor(private val context: Context) {
             }
         }
 
-        fun indexedApp(label: String, packageName: String): LaunchableApp {
+        fun buildDirectLaunchIntent(app: LaunchableApp): Intent? {
+            if (app.activityName.isBlank()) {
+                return null
+            }
+            return Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName(app.packageName, app.activityName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            }
+        }
+
+        internal fun isRefreshDue(
+            needsMigration: Boolean,
+            loadedVersion: Int,
+            lastScanMs: Long,
+            nowMs: Long,
+            ttlMs: Long = REFRESH_TTL_MS,
+        ): Boolean {
+            if (needsMigration || loadedVersion < CACHE_VERSION || lastScanMs == 0L) {
+                return true
+            }
+            val elapsedMs = nowMs - lastScanMs
+            return elapsedMs < 0L || elapsedMs >= ttlMs
+        }
+
+        private fun JSONObject.optNonNullString(key: String): String {
+            return if (isNull(key)) "" else optString(key, "")
+        }
+
+        internal fun parseCacheJson(json: String): CachedAppData {
+            return try {
+                val root = JSONObject(json)
+                val version = root.optInt("version", 0)
+                val array = root.optJSONArray("apps")
+                    ?: return CachedAppData(version = version, apps = emptyList(), needsMigration = false)
+                var missingActivityName = false
+                val apps = buildList {
+                    for (index in 0 until array.length()) {
+                        val item = array.optJSONObject(index) ?: continue
+                        val label = item.optNonNullString("label")
+                        val packageName = item.optNonNullString("packageName")
+                        if (label.isBlank() || packageName.isBlank()) {
+                            continue
+                        }
+                        val activityName = item.optNonNullString("activityName")
+                        if (activityName.isBlank()) {
+                            missingActivityName = true
+                        }
+                        val labelNorm = item.optNonNullString("labelNorm").ifBlank {
+                            normalizeForSearch(label)
+                        }
+                        val labelCompact = item.optNonNullString("labelCompact").ifBlank {
+                            compactForSearch(labelNorm)
+                        }
+                        val packageNorm = item.optNonNullString("packageNorm").ifBlank {
+                            normalizeForSearch(packageName)
+                        }
+                        val packageCompact = item.optNonNullString("packageCompact").ifBlank {
+                            compactForSearch(packageNorm)
+                        }
+                        add(
+                            LaunchableApp(
+                                label = label,
+                                packageName = packageName,
+                                labelNorm = labelNorm,
+                                labelCompact = labelCompact,
+                                packageNorm = packageNorm,
+                                packageCompact = packageCompact,
+                                activityName = activityName,
+                            ),
+                        )
+                    }
+                }
+                val needsMigration = apps.isNotEmpty() && (version < CACHE_VERSION || missingActivityName)
+                CachedAppData(
+                    version = version,
+                    apps = apps,
+                    needsMigration = needsMigration,
+                )
+            } catch (_: Exception) {
+                CachedAppData(version = 0, apps = emptyList(), needsMigration = false)
+            }
+        }
+
+        internal fun serializeCacheJson(apps: List<LaunchableApp>): String {
+            val array = JSONArray()
+            apps.forEach { app ->
+                array.put(
+                    JSONObject()
+                        .put("label", app.label)
+                        .put("packageName", app.packageName)
+                        .put("labelNorm", app.labelNorm)
+                        .put("labelCompact", app.labelCompact)
+                        .put("packageNorm", app.packageNorm)
+                        .put("packageCompact", app.packageCompact)
+                        .put("activityName", app.activityName),
+                )
+            }
+            return JSONObject()
+                .put("version", CACHE_VERSION)
+                .put("apps", array)
+                .toString()
+        }
+
+        fun indexedApp(
+            label: String,
+            packageName: String,
+            activityName: String = "",
+        ): LaunchableApp {
             val labelNorm = normalizeForSearch(label)
             val packageNorm = normalizeForSearch(packageName)
             return LaunchableApp(
@@ -430,6 +773,7 @@ class AppRepository private constructor(private val context: Context) {
                 labelCompact = compactForSearch(labelNorm),
                 packageNorm = packageNorm,
                 packageCompact = compactForSearch(packageNorm),
+                activityName = activityName,
             )
         }
 
@@ -460,17 +804,17 @@ class AppRepository private constructor(private val context: Context) {
             }
         }
 
-        private fun foldLatinForRomaji(input: String): String {
+        internal fun foldLatinForRomaji(input: String): String {
             return input.replace('c', 'k').replace('l', 'r')
         }
 
-        private fun skeletonOf(normalized: String, compact: String): String {
+        internal fun skeletonOf(normalized: String, compact: String): String {
             val hasKana = normalized.any { it in '\u3040'..'\u309F' }
             val latin = if (hasKana) compactForSearch(toRomaji(normalized)) else compact
             return consonantSkeleton(foldLatinForRomaji(latin))
         }
 
-        private fun consonantSkeleton(latin: String): String {
+        internal fun consonantSkeleton(latin: String): String {
             return buildString(latin.length) {
                 for (ch in latin.lowercase()) {
                     when {
@@ -481,7 +825,7 @@ class AppRepository private constructor(private val context: Context) {
             }
         }
 
-        private fun isSubsequence(query: String, target: String): Boolean {
+        internal fun isSubsequence(query: String, target: String): Boolean {
             if (query.isEmpty()) return false
             var index = 0
             for (ch in target) {
@@ -493,12 +837,12 @@ class AppRepository private constructor(private val context: Context) {
             return false
         }
 
-        private fun subsequenceBonus(query: String, target: String): Int {
+        internal fun subsequenceBonus(query: String, target: String): Int {
             val start = target.indexOf(query.first())
             return if (start == 0) 10 else 0
         }
 
-        private fun toRomaji(normalized: String): String {
+        internal fun toRomaji(normalized: String): String {
             val builder = StringBuilder(normalized.length * 2)
             var index = 0
             while (index < normalized.length) {
@@ -590,12 +934,13 @@ class AppRepository private constructor(private val context: Context) {
             "ちぇ" to "che", "しぇ" to "she", "じぇ" to "je",
         )
 
-        private data class AliasGroup(
+        private data class RawAliasGroup(
             val keywords: List<String>,
             val targets: List<String>,
         )
 
-        private val ALIAS_GROUPS: List<AliasGroup> = listOf(
+        internal val ALIAS_GROUPS: List<PreparedAliasGroup> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            listOf(
             alias(
                 keywords = listOf(
                     "あぷり", "アプリ", "app", "すとあ", "ストア", "store",
@@ -872,13 +1217,24 @@ class AppRepository private constructor(private val context: Context) {
                 ),
             ),
         ).map { group ->
-            AliasGroup(
-                keywords = group.keywords.map(::normalizeForSearch).distinct(),
-                targets = group.targets.map(::normalizeForSearch).distinct(),
+            val keywords = group.keywords.map(::normalizeForSearch).distinct().map { keyword ->
+                val compact = compactForSearch(keyword)
+                PreparedKeyword(
+                    normalized = keyword,
+                    compact = compact,
+                    foldedCompact = foldLatinForRomaji(compact),
+                    skeleton = skeletonOf(keyword, compact),
+                )
+            }
+            val targets = group.targets.map(::normalizeForSearch).distinct().filter { it.isNotEmpty() }
+            PreparedAliasGroup(
+                keywords = keywords,
+                targets = targets,
             )
+        }
         }
 
         private fun alias(keywords: List<String>, targets: List<String>) =
-            AliasGroup(keywords, targets)
+            RawAliasGroup(keywords, targets)
     }
 }

@@ -9,7 +9,7 @@ class AppSearchApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        AppRepository.get(this)
+        AppRepository.get(this).preloadInBackground()
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
